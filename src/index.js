@@ -5,47 +5,24 @@
 const VALID_STATUS = ["backlog", "todo", "doing", "revisit", "done", "archived"];
 const VALID_PRIORITY = ["low", "normal", "high"];
 
+// The pages use inline scripts and styles, so those stay allowed; everything
+// else is limited to this site, and it can't be framed.
+const SECURITY_HEADERS = {
+  "content-security-policy":
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "strict-transport-security": "max-age=15552000",
+};
+
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-
-    // --- auth endpoints (always reachable) ---
-    if (url.pathname === "/api/login" && request.method === "POST") {
-      return login(request, env);
-    }
-    if (url.pathname === "/api/logout") {
-      return logout();
-    }
-
-    const authed = await isAuthed(request, env);
-
-    // Page requests: serve the login page if not signed in, else the app.
-    if (!url.pathname.startsWith("/api/")) {
-      if (!authed && url.pathname !== "/login") {
-        return Response.redirect(new URL("/login", url).toString(), 302);
-      }
-      // Already signed in but sitting on /login → send to the app.
-      if (authed && url.pathname === "/login") {
-        return Response.redirect(new URL("/", url).toString(), 302);
-      }
-      // With html_handling="none" we map clean paths to their .html assets.
-      if (url.pathname === "/login") {
-        return env.ASSETS.fetch(new Request(new URL("/login.html", url), request));
-      }
-      if (url.pathname === "/") {
-        return env.ASSETS.fetch(new Request(new URL("/index.html", url), request));
-      }
-      return env.ASSETS.fetch(request);
-    }
-
-    // API requests beyond login/logout require a valid session.
-    if (!authed) return json({ error: "Unauthorized" }, 401);
-
-    try {
-      return await route(request, env, url);
-    } catch (err) {
-      return json({ error: err.message || "Internal error" }, 500);
-    }
+    const response = await handle(request, env);
+    const secured = new Response(response.body, response);
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) secured.headers.set(name, value);
+    return secured;
   },
 
   // Invoked by the Cron Trigger (see [triggers] in wrangler.toml).
@@ -55,6 +32,54 @@ export default {
     );
   },
 };
+
+async function handle(request, env) {
+  const url = new URL(request.url);
+
+  // --- auth endpoints (always reachable) ---
+  if (url.pathname === "/api/login" && request.method === "POST") {
+    return login(request, env);
+  }
+  if (url.pathname === "/api/logout") {
+    return logout();
+  }
+
+  const authed = await isAuthed(request, env);
+
+  // Page requests: serve the login page if not signed in, else the app.
+  if (!url.pathname.startsWith("/api/")) {
+    if (!authed && url.pathname !== "/login") {
+      return Response.redirect(new URL("/login", url).toString(), 302);
+    }
+    // Already signed in but sitting on /login → send to the app.
+    if (authed && url.pathname === "/login") {
+      return Response.redirect(new URL("/", url).toString(), 302);
+    }
+    // With html_handling="none" we map clean paths to their .html assets.
+    if (url.pathname === "/login") {
+      return env.ASSETS.fetch(new Request(new URL("/login.html", url), request));
+    }
+    if (url.pathname === "/") {
+      const page = await env.ASSETS.fetch(new Request(new URL("/index.html", url), request));
+      if (!hasOldSession(request)) return page;
+      // Swap a cookie from before sessions carried an expiry for a current one.
+      const upgraded = new Response(page.body, page);
+      upgraded.headers.set("set-cookie", await sessionCookie(env));
+      return upgraded;
+    }
+    return env.ASSETS.fetch(request);
+  }
+
+  // API requests beyond login/logout require a valid session.
+  if (!authed) return json({ error: "Unauthorized" }, 401);
+
+  try {
+    return await route(request, env, url);
+  } catch (err) {
+    console.error(`${request.method} ${url.pathname}:`, err);
+    return json({ error: "Internal error" }, 500);
+  }
+}
 
 // --- reminders ---------------------------------------------------------------
 
@@ -248,13 +273,14 @@ async function listTasks(env) {
 
 async function createTask(request, env) {
   const body = await readJson(request);
-  const title = (body.title || "").trim();
+  const title = text(body.title);
   if (!title) return json({ error: "Title is required" }, 400);
+  if (!validDueDate(body.due_date)) return json({ error: "due_date must be YYYY-MM-DD" }, 400);
 
   const now = new Date().toISOString();
   const task = {
     title,
-    notes: (body.notes || "").trim(),
+    notes: text(body.notes),
     status: VALID_STATUS.includes(body.status) ? body.status : "backlog",
     priority: VALID_PRIORITY.includes(body.priority) ? body.priority : "normal",
     due_date: body.due_date || null,
@@ -338,6 +364,7 @@ async function updateTask(request, env, id) {
     values.push(body.priority);
   }
   if ("due_date" in body) {
+    if (!validDueDate(body.due_date)) return json({ error: "due_date must be YYYY-MM-DD" }, 400);
     fields.push("due_date = ?");
     values.push(body.due_date || null);
     // New due date → allow a fresh reminder for it.
@@ -375,26 +402,39 @@ async function deleteTask(env, id) {
 // --- auth ----------------------------------------------------------------
 
 const COOKIE = "tm_session";
-const SESSION_DAYS = 30;
+const SESSION_SECONDS = 30 * 24 * 60 * 60;
+// Sessions used to have no expiry. They are accepted, and replaced on the next
+// page load, until this date.
+const OLD_SESSIONS_END = Date.parse("2027-03-31");
 
 async function login(request, env) {
-  const body = await readJson(request);
-  const user = (body.username || "").trim();
-  const pass = body.password || "";
+  // Rate limit binding from wrangler.toml; without it nothing is limited.
+  if (env.LOGIN_LIMITER) {
+    const ip = request.headers.get("cf-connecting-ip") || "unknown";
+    const { success } = await env.LOGIN_LIMITER.limit({ key: ip });
+    if (!success) return json({ error: "Too many attempts. Try again in a minute." }, 429);
+  }
 
-  if (user !== env.AUTH_USER || pass !== env.AUTH_PASS) {
+  if (!env.AUTH_USER || !env.AUTH_PASS) {
+    return json({ error: "AUTH_USER and AUTH_PASS are not set. See the README." }, 500);
+  }
+
+  const body = await readJson(request);
+  const pass = typeof body.password === "string" ? body.password : "";
+  const userOk = await safeEqual(text(body.username), env.AUTH_USER);
+  const passOk = await safeEqual(pass, env.AUTH_PASS);
+  if (!userOk || !passOk) {
     return json({ error: "Wrong username or password" }, 401);
   }
 
-  const token = await signSession(env.AUTH_USER, env);
-  const maxAge = SESSION_DAYS * 24 * 60 * 60;
-  return new Response(JSON.stringify({ ok: true }), {
-    status: 200,
-    headers: {
-      "content-type": "application/json",
-      "set-cookie": `${COOKIE}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAge}`,
-    },
-  });
+  const response = json({ ok: true });
+  response.headers.set("set-cookie", await sessionCookie(env));
+  return response;
+}
+
+async function sessionCookie(env) {
+  const token = await signSession(env);
+  return `${COOKIE}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${SESSION_SECONDS}`;
 }
 
 function logout() {
@@ -414,34 +454,39 @@ async function isAuthed(request, env) {
   return verifySession(token, env);
 }
 
-// Session token = base64(user) . hexHmac(user). Signed with AUTH_SECRET so it
-// can't be forged; no server-side storage needed.
-async function signSession(user, env) {
-  const payload = btoa(user);
-  const sig = await hmac(payload, env);
-  return `${payload}.${sig}`;
+// Session token = "v2." + expiry (Unix seconds) + "." + hexHmac. No server-side
+// storage needed. The key includes the login, so changing the password ends
+// every session, and there is no built-in fallback key.
+async function signSession(env, expires = Math.floor(Date.now() / 1000) + SESSION_SECONDS) {
+  const payload = `v2.${expires}`;
+  return `${payload}.${await hmac(payload, sessionKey(env))}`;
+}
+
+function sessionKey(env) {
+  return JSON.stringify([env.AUTH_SECRET || "", env.AUTH_USER, env.AUTH_PASS]);
 }
 
 async function verifySession(token, env) {
-  const dot = token.lastIndexOf(".");
-  if (dot < 0) return false;
-  const payload = token.slice(0, dot);
-  const sig = token.slice(dot + 1);
-  const expected = await hmac(payload, env);
-  // Constant-time-ish compare.
-  if (sig.length !== expected.length) return false;
-  let diff = 0;
-  for (let i = 0; i < sig.length; i++) diff |= sig.charCodeAt(i) ^ expected.charCodeAt(i);
-  if (diff !== 0) return false;
-  try {
-    return atob(payload) === env.AUTH_USER;
-  } catch {
-    return false;
-  }
+  if (!env.AUTH_USER || !env.AUTH_PASS) return false;
+
+  if (!token.startsWith("v2.")) return verifyOldSession(token, env);
+  const expires = Number(token.split(".")[1]);
+  if (!(expires > Date.now() / 1000)) return false;
+  return safeEqual(token, await signSession(env, expires));
 }
 
-async function hmac(data, env) {
-  const secret = env.AUTH_SECRET || "dev-insecure-secret-change-me";
+// Old token = base64(user) . hexHmac(base64(user)), signed with AUTH_SECRET.
+async function verifyOldSession(token, env) {
+  if (!env.AUTH_SECRET || Date.now() > OLD_SESSIONS_END) return false;
+  const payload = btoa(env.AUTH_USER);
+  return safeEqual(token, `${payload}.${await hmac(payload, env.AUTH_SECRET)}`);
+}
+
+function hasOldSession(request) {
+  return !(readCookie(request, COOKIE) || "").startsWith("v2.");
+}
+
+async function hmac(data, secret) {
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -451,6 +496,16 @@ async function hmac(data, env) {
   );
   const buf = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Compares digests, so the time taken says nothing about either string.
+async function safeEqual(a, b) {
+  const digest = async (s) =>
+    new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+  const [x, y] = [await digest(a), await digest(b)];
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
 }
 
 function readCookie(request, name) {
@@ -466,15 +521,24 @@ function readCookie(request, name) {
 
 async function readJson(request) {
   try {
-    return await request.json();
+    const body = await request.json();
+    return body && typeof body === "object" ? body : {};
   } catch {
     return {};
   }
 }
 
+function text(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function validDueDate(value) {
+  return !value || (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value));
+}
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
   });
 }

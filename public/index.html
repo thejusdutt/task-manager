@@ -301,11 +301,23 @@
   </div>
 
   <script>
+    // Session ended (expired, or the password changed): back to the login page.
+    async function call(path, method, data) {
+      const r = await fetch(path, data === undefined ? { method } : {
+        method, headers: { "content-type": "application/json" }, body: JSON.stringify(data),
+      });
+      if (r.status === 401) {
+        location.href = "/login";
+        throw new Error("Signed out");
+      }
+      return r.json();
+    }
+
     const api = {
-      list:   ()         => fetch("/api/tasks").then(r => r.json()),
-      create: (data)     => fetch("/api/tasks", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) }).then(r => r.json()),
-      update: (id, data) => fetch(`/api/tasks/${id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(data) }).then(r => r.json()),
-      remove: (id)       => fetch(`/api/tasks/${id}`, { method: "DELETE" }).then(r => r.json()),
+      list:   ()         => call("/api/tasks", "GET"),
+      create: (data)     => call("/api/tasks", "POST", data),
+      update: (id, data) => call(`/api/tasks/${id}`, "PATCH", data),
+      remove: (id)       => call(`/api/tasks/${id}`, "DELETE"),
     };
 
     // Board columns. 'archived' is deliberately absent: archived tasks live in
@@ -369,7 +381,7 @@
                 <option value="high" ${t.priority === "high" ? "selected" : ""}>High</option>
               </select>
               <select class="edit-status" title="Status">${statusOptions(t.status)}</select>
-              <input type="date" class="edit-due" title="Due date" value="${t.due_date || ""}" />
+              <input type="date" class="edit-due" title="Due date" value="${esc(t.due_date)}" />
             </div>
             <div class="edit-actions">
               <button type="submit" class="btn-save">Save</button>
